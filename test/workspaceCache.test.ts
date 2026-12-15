@@ -8,6 +8,12 @@ import {
   type KeyValueStorage,
 } from "../src/utils/cache/workspaceCache.ts";
 import {
+  clearSessionHint,
+  readSessionHint,
+  SESSION_HINT_KEY,
+  writeSessionHint,
+} from "../src/utils/cache/sessionHint.ts";
+import {
   deriveKeyMaterial,
   encryptPayload,
   importKeyMaterial,
@@ -244,4 +250,107 @@ test("reopening with the same secret does not rewrite the last user", async () =
   await cache.open(ALICE, SECRET);
   await cache.open(ALICE, SECRET);
   assert.equal(writes.filter((written) => written === USER_KEY).length, 1);
+});
+
+test("a close during restore prevents the stale restore from re-opening the cache", async () => {
+  const backing = createMemoryStorage();
+  await createWorkspaceCache({ storage: backing }).open(ALICE, SECRET);
+  await createWorkspaceCache({ storage: backing }).writeCollections(
+    ALICE.uid,
+    COLLECTIONS,
+  );
+
+  let releaseRead!: (value: string | null) => void;
+  const pausedRead = new Promise<string | null>((resolve) => {
+    releaseRead = resolve;
+  });
+
+  const storage: KeyValueStorage = {
+    read: async (key) => {
+      if (key === BOOTSTRAP_KEY) {
+        return pausedRead;
+      }
+      return backing.read(key);
+    },
+    write: backing.write,
+  };
+
+  const savedBootstrap = backing.entries.get(BOOTSTRAP_KEY) ?? null;
+  const cache = createWorkspaceCache({ storage });
+  const restorePromise = cache.restore();
+
+  await cache.close({ clearCollectionsFor: ALICE.uid });
+  releaseRead(savedBootstrap);
+
+  assert.equal(await restorePromise, null);
+  assert.equal(cache.isReady(), false);
+  assert.equal(backing.entries.has(USER_KEY), false);
+  assert.equal(backing.entries.has(BOOTSTRAP_KEY), false);
+});
+
+test("a close during open prevents the stale open from persisting cache state", async () => {
+  const backing = createMemoryStorage();
+  const cache = createWorkspaceCache({ storage: backing });
+
+  const openPromise = cache.open(ALICE, SECRET);
+  await cache.close({ clearCollectionsFor: ALICE.uid });
+
+  assert.equal(await openPromise, false);
+  assert.equal(cache.isReady(), false);
+  assert.equal(backing.entries.has(USER_KEY), false);
+  assert.equal(backing.entries.has(BOOTSTRAP_KEY), false);
+});
+
+test("session hint stores only non-secret user summary and drops corrupt records", () => {
+  const map = new Map<string, string>();
+  const syncStorage = {
+    getItem: (key: string) => map.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      map.set(key, value);
+    },
+    removeItem: (key: string) => {
+      map.delete(key);
+    },
+  };
+
+  assert.equal(readSessionHint(syncStorage), null);
+
+  writeSessionHint(
+    { ...ALICE, refreshToken: "must-not-persist" } as typeof ALICE,
+    syncStorage,
+  );
+  const raw = map.get(SESSION_HINT_KEY);
+  assert.ok(raw);
+  assert.ok(!raw.includes("must-not-persist"));
+  assert.deepEqual(readSessionHint(syncStorage), ALICE);
+
+  map.set(SESSION_HINT_KEY, "{not-valid-json");
+  assert.equal(readSessionHint(syncStorage), null);
+  assert.equal(map.has(SESSION_HINT_KEY), false);
+
+  map.set(SESSION_HINT_KEY, JSON.stringify({ uid: "   " }));
+  assert.equal(readSessionHint(syncStorage), null);
+  assert.equal(map.has(SESSION_HINT_KEY), false);
+
+  writeSessionHint(ALICE, syncStorage);
+  clearSessionHint(syncStorage);
+  assert.equal(readSessionHint(syncStorage), null);
+});
+
+test("session hint swallows storage quota errors", () => {
+  const throwingStorage = {
+    getItem: () => {
+      throw new Error("SecurityError");
+    },
+    setItem: () => {
+      throw new Error("QuotaExceededError");
+    },
+    removeItem: () => {
+      throw new Error("SecurityError");
+    },
+  };
+
+  assert.equal(readSessionHint(throwingStorage), null);
+  assert.doesNotThrow(() => writeSessionHint(ALICE, throwingStorage));
+  assert.doesNotThrow(() => clearSessionHint(throwingStorage));
 });

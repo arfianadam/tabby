@@ -6,6 +6,11 @@ import {
   readPersistedSession,
 } from "@/firebase/persistedSession";
 import {
+  clearSessionHint,
+  readSessionHint,
+  writeSessionHint,
+} from "@/utils/cache/sessionHint";
+import {
   workspaceCache,
   type WorkspaceUser,
 } from "@/utils/cache/workspaceCache";
@@ -21,12 +26,15 @@ const toCachedUser = ({ uid, email }: WorkspaceUser): WorkspaceUser => ({
 export const useAuthState = () => {
   const initialFirebaseUser = auth.currentUser;
   const [persistedSession] = useState(() => readPersistedSession());
+  const [sessionHint] = useState(() => readSessionHint());
 
   const initialCachedSummary = initialFirebaseUser
     ? toCachedUser(initialFirebaseUser)
     : persistedSession
       ? toCachedUser(persistedSession)
-      : null;
+      : sessionHint
+        ? toCachedUser(sessionHint)
+        : null;
 
   const [user, setUser] = useState<User | null>(initialFirebaseUser);
   const [cachedUser, setCachedUserState] = useState<WorkspaceUser | null>(
@@ -43,6 +51,9 @@ export const useAuthState = () => {
 
   useEffect(() => {
     let cancelled = false;
+    let authEventSeq = 0;
+
+    const isCurrent = (seq: number) => !cancelled && seq === authEventSeq;
 
     const bootstrapTimeout = window.setTimeout(() => {
       if (!cancelled) {
@@ -50,63 +61,86 @@ export const useAuthState = () => {
       }
     }, BOOTSTRAP_TIMEOUT_MS);
 
-    const finishBootstrap = () => {
-      if (!cancelled) {
+    const finishBootstrap = (seq: number) => {
+      if (isCurrent(seq)) {
         window.clearTimeout(bootstrapTimeout);
         setInitializing(false);
       }
     };
 
-    const adoptCache = (summary: WorkspaceUser, ready: boolean) => {
-      if (!cancelled) {
+    const adoptCache = (
+      summary: WorkspaceUser,
+      ready: boolean,
+      seq: number,
+    ) => {
+      if (isCurrent(seq)) {
+        writeSessionHint(summary);
         setCachedUserState(summary);
         setCacheReady(ready);
         lastCachedUidRef.current = summary.uid;
       }
     };
 
-    const openCache = async (summary: WorkspaceUser, secret: string) => {
+    const openCache = async (
+      summary: WorkspaceUser,
+      secret: string,
+      seq: number,
+    ) => {
       const ready = await workspaceCache.open(summary, secret);
-      adoptCache(summary, ready);
+      if (!isCurrent(seq)) {
+        return false;
+      }
+      adoptCache(summary, ready, seq);
       return ready;
     };
 
-    const closeCache = async () => {
+    const closeCache = async (seq: number) => {
+      clearSessionHint();
       clearOmniboxIndex();
       await workspaceCache.close({
         clearCollectionsFor: lastCachedUidRef.current,
       });
-      lastCachedUidRef.current = null;
-      if (!cancelled) {
-        setCachedUserState(null);
-        setCacheReady(false);
+      if (!isCurrent(seq)) {
+        return;
       }
+      lastCachedUidRef.current = null;
+      setCachedUserState(null);
+      setCacheReady(false);
     };
 
     const bootstrap = async () => {
+      const seq = authEventSeq;
       if (initialFirebaseUser) {
         const secret = getSessionSecret(initialFirebaseUser);
         if (secret) {
-          await openCache(toCachedUser(initialFirebaseUser), secret);
-        } else if (!cancelled) {
-          setCachedUserState(toCachedUser(initialFirebaseUser));
+          await openCache(toCachedUser(initialFirebaseUser), secret, seq);
+        } else if (isCurrent(seq)) {
+          const summary = toCachedUser(initialFirebaseUser);
+          writeSessionHint(summary);
+          setCachedUserState(summary);
+          lastCachedUidRef.current = summary.uid;
         }
         return;
       }
 
       if (persistedSession) {
         const { refreshToken } = persistedSession;
-        if (await openCache(toCachedUser(persistedSession), refreshToken)) {
-          finishBootstrap();
+        if (
+          await openCache(toCachedUser(persistedSession), refreshToken, seq)
+        ) {
+          finishBootstrap(seq);
         }
         return;
       }
 
       const restored = await workspaceCache.restore();
+      if (!isCurrent(seq)) {
+        return;
+      }
       if (restored) {
-        adoptCache(restored.user, restored.ready);
+        adoptCache(restored.user, restored.ready, seq);
         if (restored.ready) {
-          finishBootstrap();
+          finishBootstrap(seq);
         }
       }
     };
@@ -116,31 +150,36 @@ export const useAuthState = () => {
     const unsubscribe = onAuthStateChanged(
       auth,
       (nextUser) => {
+        const seq = ++authEventSeq;
         window.clearTimeout(bootstrapTimeout);
         setUser(nextUser);
         const settle = () => {
-          if (!cancelled) {
+          if (isCurrent(seq)) {
             setInitializing(false);
           }
         };
         if (!nextUser) {
-          void closeCache().finally(settle);
+          void closeCache(seq).finally(settle);
           return;
         }
 
+        const summary = toCachedUser(nextUser);
         const secret = getSessionSecret(nextUser);
         if (!secret) {
-          if (!cancelled) {
-            setCachedUserState(toCachedUser(nextUser));
+          if (isCurrent(seq)) {
+            writeSessionHint(summary);
+            setCachedUserState(summary);
             setCacheReady(false);
+            lastCachedUidRef.current = summary.uid;
           }
           settle();
           return;
         }
 
-        void openCache(toCachedUser(nextUser), secret).finally(settle);
+        void openCache(summary, secret, seq).finally(settle);
       },
       (err) => {
+        authEventSeq += 1;
         window.clearTimeout(bootstrapTimeout);
         setError(err);
         setInitializing(false);

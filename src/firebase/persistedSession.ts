@@ -1,8 +1,8 @@
 import type { User } from "firebase/auth";
 import { auth } from "@/firebase/client";
 
-// Relies on Firebase Auth internals: the browserLocalPersistence record and
-// the refresh token kept on the user's stsTokenManager.
+// Relies on Firebase Auth internals: any legacy/fallback browserLocalPersistence
+// record in localStorage and the refresh token kept on the user's stsTokenManager.
 
 type StsTokenManager = { refreshToken?: string };
 

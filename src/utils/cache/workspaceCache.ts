@@ -72,6 +72,7 @@ export const createWorkspaceCache = ({
   storage = createBrowserStorage(),
 }: { storage?: KeyValueStorage } = {}): WorkspaceCache => {
   let context: EncryptionContext | null = null;
+  let lifecycleVersion = 0;
   // Last plaintext written per record, to skip re-encrypting identical data.
   let lastUserPayload: string | null = null;
   const collectionsPayloads = new Map<string, string>();
@@ -96,7 +97,14 @@ export const createWorkspaceCache = ({
     }
   };
 
-  const activate = async (uid: string, keyMaterial: string | null) => {
+  const activate = async (
+    uid: string,
+    keyMaterial: string | null,
+    version: number,
+  ) => {
+    if (version !== lifecycleVersion) {
+      return;
+    }
     if (!keyMaterial || !hasCryptoSupport()) {
       context = null;
       resetPayloads();
@@ -111,7 +119,9 @@ export const createWorkspaceCache = ({
       try {
         await existing.keyPromise;
       } catch {
-        context = null;
+        if (context === existing) {
+          context = null;
+        }
       }
       return;
     }
@@ -125,13 +135,15 @@ export const createWorkspaceCache = ({
     try {
       await next.keyPromise;
     } catch {
-      context = null;
+      if (context === next) {
+        context = null;
+      }
     }
   };
 
-  const writeLastUser = async (user: WorkspaceUser) => {
+  const writeLastUser = async (user: WorkspaceUser, version: number) => {
     try {
-      if (!context) {
+      if (!context || version !== lifecycleVersion) {
         return;
       }
       const payload = JSON.stringify(user);
@@ -139,10 +151,13 @@ export const createWorkspaceCache = ({
         return;
       }
       const key = await getKey(context.uid);
-      if (!key) {
+      if (!key || version !== lifecycleVersion) {
         return;
       }
       const encrypted = await encryptPayload(key, payload);
+      if (version !== lifecycleVersion) {
+        return;
+      }
       lastUserPayload = payload;
       await storage.write(USER_KEY, encrypted);
     } catch {
@@ -150,9 +165,9 @@ export const createWorkspaceCache = ({
     }
   };
 
-  const readBootstrapRecord = async () => {
+  const readBootstrapRecord = async (version: number) => {
     const raw = await storage.read(BOOTSTRAP_KEY);
-    if (!raw) {
+    if (!raw || version !== lifecycleVersion) {
       return null;
     }
     try {
@@ -163,7 +178,9 @@ export const createWorkspaceCache = ({
     } catch {
       // fall through and drop the corrupt record
     }
-    await storage.write(BOOTSTRAP_KEY, null);
+    if (version === lifecycleVersion) {
+      await storage.write(BOOTSTRAP_KEY, null);
+    }
     return null;
   };
 
@@ -174,6 +191,7 @@ export const createWorkspaceCache = ({
 
   return {
     open: async (user, secret) => {
+      const version = ++lifecycleVersion;
       const summary: WorkspaceUser = { uid: user.uid, email: user.email };
       let keyMaterial: string | null = null;
       if (secret) {
@@ -183,27 +201,44 @@ export const createWorkspaceCache = ({
           // crypto can be unavailable or blocked
         }
       }
-      await activate(summary.uid, keyMaterial);
+      if (version !== lifecycleVersion) {
+        return false;
+      }
+      await activate(summary.uid, keyMaterial, version);
+      if (version !== lifecycleVersion) {
+        return false;
+      }
       if (keyMaterial) {
         const record: BootstrapRecord = { ...summary, keyMaterial };
         await storage.write(BOOTSTRAP_KEY, JSON.stringify(record));
       }
-      await writeLastUser(summary);
-      return isReady(summary.uid);
+      if (version !== lifecycleVersion) {
+        return false;
+      }
+      await writeLastUser(summary, version);
+      return version === lifecycleVersion && isReady(summary.uid);
     },
 
     restore: async () => {
-      const record = await readBootstrapRecord();
-      if (!record) {
+      const version = ++lifecycleVersion;
+      const record = await readBootstrapRecord(version);
+      if (!record || version !== lifecycleVersion) {
         return null;
       }
       const user: WorkspaceUser = { uid: record.uid, email: record.email };
-      await activate(user.uid, record.keyMaterial);
-      await writeLastUser(user);
+      await activate(user.uid, record.keyMaterial, version);
+      if (version !== lifecycleVersion) {
+        return null;
+      }
+      await writeLastUser(user, version);
+      if (version !== lifecycleVersion) {
+        return null;
+      }
       return { user, ready: isReady(user.uid) };
     },
 
     close: async ({ clearCollectionsFor } = {}) => {
+      lifecycleVersion += 1;
       context = null;
       resetPayloads();
       await storage.write(USER_KEY, null);

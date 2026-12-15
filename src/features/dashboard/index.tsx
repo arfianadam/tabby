@@ -10,6 +10,7 @@ import {
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import { faFolderPlus, faPlus, faSpinner } from "@/utils/uiIcons";
 import { auth } from "@/firebase/client";
+import { clearSessionHint } from "@/utils/cache/sessionHint";
 import { clearOmniboxIndex, syncOmniboxIndex } from "@/utils/omniboxIndex";
 import { useCollectionSync } from "./hooks/useCollectionSync";
 import { useSelectedCollection } from "./hooks/useSelectedCollection";
@@ -256,6 +257,7 @@ const Dashboard = ({ user, allowSync, cacheReady }: DashboardProps) => {
         tone: "default",
       });
       if (confirmed) {
+        clearSessionHint();
         clearOmniboxIndex();
         await signOut(auth);
       }
